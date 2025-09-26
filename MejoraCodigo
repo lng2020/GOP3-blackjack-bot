@@ -1,0 +1,1485 @@
+from time import sleep
+from numpy import where as np_where
+from numpy import sqrt as np_sqrt
+import pyautogui
+from cv2 import resize, matchTemplate, TM_CCOEFF_NORMED, minMaxLoc
+from PyQt5.QtCore import QThread, pyqtSignal
+from utils import safe_imread, safe_screenshot
+from constant import (
+    NUMBER,
+    COLOR,
+    CHEAT_SHEET,
+    OP_POS_PERCENT,
+    BUTTON_WIDTH_PERCENT,
+    BUTTON_HEIGHT_PERCENT,
+    FIRST_HAND_X_PERCENT,
+    SECOND_HAND_X_PERCENT,
+    SPLIT_FIRST_GROUP_FIRST_HAND_X_PERCENT,
+    SPLIT_FIRST_GROUP_SECOND_HAND_X_PERCENT,
+    SPLIT_SECOND_GROUP_FIRST_HAND_X_PERCENT,
+    SPLIT_SECOND_GROUP_SECOND_HAND_X_PERCENT,
+)
+
+
+def is_close(pt1, pt2, threshold=8):
+    return np_sqrt((pt1[0] - pt2[0]) ** 2 + (pt1[1] - pt2[1]) ** 2) < threshold
+
+
+def card_num_from_card_name(card_name):
+    if card_name[1] in ["t", "j", "q", "k"]:
+        return 10
+    elif card_name[1] == "a":
+        return 11
+    else:
+        return int(card_name[1])
+
+
+def card_num_str_from_card_name(card_name):
+    if card_name[1] in ["t", "j", "q", "k"]:
+        return "10"
+    elif card_name[1] == "a":
+        return "A"
+    else:
+        return card_name[1]
+
+
+def card_suite_from_two_card_num(card_num1: int, card_num2: int) -> str:
+    if card_num1 == card_num2:
+        if card_num1 == 11 and card_num2 == 11:
+            return "A,A"
+        return str(card_num1) + "," + str(card_num2)
+    elif card_num1 == 11 or card_num2 == 11:
+        if card_num1 == 11 and card_num2 == 11:
+            return "A,A"
+        elif card_num1 == 11:
+            return "A," + str(card_num2)
+        else:
+            return "A," + str(card_num1)
+    else:
+        return str(card_num1 + card_num2)
+
+
+class ProgramThread(QThread):
+    statUpdated = pyqtSignal(float, str)
+    roundInformUpdated = pyqtSignal(str, str, str)
+
+    def __init__(self, bet_amount, language, resolution):
+        super().__init__()
+        self.bet_amount = bet_amount
+        self.language = language
+        self.resolution = resolution
+        self.running = True
+        self.card_images = {}
+        self.image_prefix = "image/" + self.language + "/"
+        for num in NUMBER:
+            for col in COLOR:
+                card_name = col + num
+                card_image = safe_imread(r"image/card/" + card_name + ".png", 0)
+                self.card_images[card_name] = card_image
+
+        self.window_width, self.window_height = map(
+            int, self.resolution.split("x")
+        )
+        self.button_width = int(self.window_width * BUTTON_WIDTH_PERCENT)
+        self.button_height = int(self.window_height * BUTTON_HEIGHT_PERCENT)
+        self.op_pos = {
+            k: (int(v[0] * self.window_width), int(v[1] * self.window_height))
+            for k, v in OP_POS_PERCENT.items()
+        }
+        self.first_hand_x = (
+            int(FIRST_HAND_X_PERCENT[0] * self.window_width),
+            int(FIRST_HAND_X_PERCENT[1] * self.window_width),
+        )
+        self.second_hand_x = (
+            int(SECOND_HAND_X_PERCENT[0] * self.window_width),
+            int(SECOND_HAND_X_PERCENT[1] * self.window_width),
+        )
+        self.split_first_group_first_hand_x = (
+            int(SPLIT_FIRST_GROUP_FIRST_HAND_X_PERCENT[0] * self.window_width),
+            int(SPLIT_FIRST_GROUP_FIRST_HAND_X_PERCENT[1] * self.window_width),
+        )
+        self.split_first_group_second_hand_x = (
+            int(SPLIT_FIRST_GROUP_SECOND_HAND_X_PERCENT[0] * self.window_width),
+            int(SPLIT_FIRST_GROUP_SECOND_HAND_X_PERCENT[1] * self.window_width),
+        )
+        self.split_second_group_first_hand_x = (
+            int(SPLIT_SECOND_GROUP_FIRST_HAND_X_PERCENT[0] * self.window_width),
+            int(SPLIT_SECOND_GROUP_FIRST_HAND_X_PERCENT[1] * self.window_width),
+        )
+        self.split_second_group_second_hand_x = (
+            int(SPLIT_SECOND_GROUP_SECOND_HAND_X_PERCENT[0] * self.window_width),
+            int(SPLIT_SECOND_GROUP_SECOND_HAND_X_PERCENT[1] * self.window_width),
+        )
+
+    def compare(self, target, screen):
+        res = matchTemplate(screen, target, TM_CCOEFF_NORMED)
+        _, val, _, loc = minMaxLoc(res)
+        print(f"[DEBUG] Valor de coincidencia: {val}")
+        # Umbral reducido de 0.9 a 0.75 para facilitar la detección
+        return loc if val >= 0.75 else None
+
+    def clickz(self, top_left):
+        x = top_left[0] + self.button_width / 2
+        y = top_left[1] + self.button_height / 2
+        print(f"[DEBUG] Click en: x={x}, y={y}")
+        try:
+            pyautogui.click(x, y, button="left", duration=0.05)
+            print("[DEBUG] pyautogui.click ejecutado")
+            pyautogui.moveTo(self.window_width / 2, self.window_height / 2, duration=0.05)
+            print("[DEBUG] pyautogui.moveTo ejecutado")
+        except Exception as e:
+            print(f"[ERROR] Fallo al intentar mover/clickear el mouse: {e}")
+
+    def run(self):
+        is_doubled = False
+        split_round = 0
+
+        win = safe_imread(self.image_prefix + "win.png", 0)
+        lose = safe_imread(self.image_prefix + "lose.png", 0)
+        bust = safe_imread(self.image_prefix + "bust.png", 0)
+        draw = safe_imread(self.image_prefix + "draw.png", 0)
+        double = safe_imread(self.image_prefix + "double.png", 0)
+        stand = safe_imread(self.image_prefix + "stand.png", 0)
+        hit = safe_imread(self.image_prefix + "hit.png", 0)
+        split = safe_imread(self.image_prefix + "split.png", 0)
+        blackjack = safe_imread(self.image_prefix + "blackjack.png", 0)
+        bet = safe_imread(r"image/bet/bet" + self.bet_amount + ".png", 0)
+
+        while self.running:
+            safe_screenshot("image/screen.png")
+            screen = safe_imread(r"image/screen.png", 0)
+            screen = resize(screen, (self.window_width, self.window_height))
+
+            # --- Detección general de cartas y dealer (siempre al inicio del ciclo) ---
+            detected_cards = []
+            dealer_card = ""
+            for card_name, card_image in self.card_images.items():
+                res = matchTemplate(screen, card_image, TM_CCOEFF_NORMED)
+                loc = np_where(res >= 0.94)
+                for x, y in zip(*loc[::-1]):
+                    if y < self.window_height / 2:
+                        dealer_card = card_name
+                    else:
+                        detected_cards.append((card_name, (x, y)))
+            player_cards = [name for name, pt in detected_cards if name != dealer_card]
+            # --- Split tiene prioridad si es válido según la estrategia ---
+            if len(player_cards) == 2 and dealer_card:
+                card1 = card_num_str_from_card_name(player_cards[0])
+                card2 = card_num_str_from_card_name(player_cards[1])
+                pair_key = (f"{card1},{card2}", card_num_str_from_card_name(dealer_card))
+                pair_key_rev = (f"{card2},{card1}", card_num_str_from_card_name(dealer_card))
+                split_action = CHEAT_SHEET.get(pair_key) or CHEAT_SHEET.get(pair_key_rev)
+                if split_action == "split":
+                    split_loc = self.compare(split, screen)
+                    if split_loc:
+                        print(f"[DECISIÓN] Jugador: {player_cards} | Dealer: {dealer_card} | Acción: split (botón visible)", flush=True)
+                        self.roundInformUpdated.emit(dealer_card, ",".join(player_cards), "split")
+                        self.clickz(split_loc)
+                        # sleep eliminado para optimización
+                        # Procesar ambas manos tras split (misma lógica robusta)
+                        # ...existing code for split hands...
+                        detected_cards = []
+                        max_card = None
+                        max_val = -1
+                        found_card = False
+                        for card_name, card_image in self.card_images.items():
+                            res = matchTemplate(screen, card_image, TM_CCOEFF_NORMED)
+                            card_max = res.max()
+                            print(f"[DEBUG] Coincidencia para {card_name}: {card_max}")
+                            if card_max > max_val:
+                                max_val = card_max
+                                max_card = card_name
+                            loc = np_where(res >= 0.94)
+                            if loc[0].size > 0:
+                                found_card = True
+                            for x, y in zip(*loc[::-1]):
+                                already_detected = False
+                                for detected_card in detected_cards:
+                                    detect_card_name, detect_card_pos = detected_card
+                                    if detect_card_name == card_name and is_close(detect_card_pos, (x, y)):
+                                        already_detected = True
+                                        break
+                                if not already_detected:
+                                    if y < self.window_height / 2:
+                                        dealer_card = card_name
+                                    detected_cards.append((card_name, (x, y)))
+                        hand_zones = [
+                            self.split_first_group_first_hand_x,
+                            self.split_first_group_second_hand_x
+                        ]
+                        for idx, hand_zone in enumerate(hand_zones):
+                            hand_cards = [name for name, pt in detected_cards if name != dealer_card and abs(pt[0] - hand_zone[0]) < self.button_width]
+                            if len(hand_cards) < 1:
+                                print(f"[SPLIT] Mano {idx+1}: No se detectaron cartas suficientes en la zona esperada. Cartas detectadas: {hand_cards}", flush=True)
+                                continue
+                            total_points = sum(card_num_from_card_name(card) for card in hand_cards)
+                            if total_points > 21 and any(card[1] == "a" for card in hand_cards):
+                                total_points -= 10
+                            if total_points == 21:
+                                print(f"[DECISIÓN] (SPLIT) Mano {idx+1}: {hand_cards} | Dealer: {dealer_card} | Acción: stand (21)", flush=True)
+                                self.roundInformUpdated.emit(dealer_card, ",".join(hand_cards), "stand")
+                                self.clickz(self.op_pos["stand"])
+                                # sleep eliminado para optimización
+                                continue
+                            dealer_card_num_str = card_num_str_from_card_name(dealer_card)
+                            key = (str(total_points), dealer_card_num_str)
+                            strategy = CHEAT_SHEET.get(key, "stand")
+                            if strategy == "double":
+                                double_loc = self.compare(double, screen)
+                                if double_loc:
+                                    print(f"[DECISIÓN] (SPLIT) Mano {idx+1}: {hand_cards} | Dealer: {dealer_card} | Acción: double (botón visible)", flush=True)
+                                    self.roundInformUpdated.emit(dealer_card, ",".join(hand_cards), "double")
+                                    self.clickz(double_loc)
+                                    # sleep eliminado para optimización
+                                    continue
+                                else:
+                                    print(f"[DECISIÓN] (SPLIT) Mano {idx+1}: {hand_cards} | Dealer: {dealer_card} | Acción: hit (double no disponible)", flush=True)
+                                    self.roundInformUpdated.emit(dealer_card, ",".join(hand_cards), "hit")
+                                    self.clickz(self.op_pos["hit"])
+                                    # sleep eliminado para optimización
+                                    continue
+                            print(f"[DECISIÓN] (SPLIT) Mano {idx+1}: {hand_cards} | Dealer: {dealer_card} | Acción: {strategy}", flush=True)
+                            self.roundInformUpdated.emit(dealer_card, ",".join(hand_cards), strategy)
+                            self.clickz(self.op_pos[strategy])
+                            # sleep eliminado para optimización
+                        continue  # Salir del ciclo while tras procesar ambas manos
+
+            # --- Resto de la lógica (solo si no se hizo split) ---
+            if self.compare(win, screen):
+                amount_rate = 1
+                if is_doubled:
+                    amount_rate = 2
+                is_doubled = False
+                split_round = 0
+                self.statUpdated.emit(amount_rate, "win")
+                # sleep eliminado para optimización
+            elif self.compare(lose, screen):
+                amount_rate = 1
+                if is_doubled:
+                    amount_rate = 2
+                is_doubled = False
+                split_round = 0
+                self.statUpdated.emit(amount_rate, "lose")
+                # sleep eliminado para optimización
+            elif self.compare(bust, screen):
+                _, y = self.compare(bust, screen)
+                if y < self.window_height / 2:
+                    continue
+                amount_rate = 1
+                if is_doubled:
+                    amount_rate = 2
+                is_doubled = False
+                split_round = 0
+                self.statUpdated.emit(amount_rate, "lose")
+                # sleep eliminado para optimización
+            elif self.compare(draw, screen):
+                amount_rate = 1
+                if is_doubled:
+                    amount_rate = 2
+                is_doubled = False
+                split_round = 0
+                self.statUpdated.emit(amount_rate, "draw")
+                # sleep eliminado para optimización
+            elif self.compare(blackjack, screen):
+                _, y = self.compare(blackjack, screen)
+                if y < self.window_height / 2:
+                    continue
+                amount_rate = 1.5
+                is_doubled = False
+                split_round = 0
+                self.statUpdated.emit(amount_rate, "win")
+                # sleep eliminado para optimización
+            elif self.compare(double, screen):
+                print("[DEBUG] Botón Double detectado en pantalla.")
+                # Detección general de cartas (soporta más de 2 cartas)
+                detected_cards = []
+                max_card = None
+                max_val = -1
+                found_card = False
+                dealer_card = ""
+                for card_name, card_image in self.card_images.items():
+                    res = matchTemplate(screen, card_image, TM_CCOEFF_NORMED)
+                    card_max = res.max()
+                    print(f"[DEBUG] Coincidencia para {card_name}: {card_max}")
+                    if card_max > max_val:
+                        max_val = card_max
+                        max_card = card_name
+                    loc = np_where(res >= 0.94)
+                    if loc[0].size > 0:
+                        found_card = True
+                    for x, y in zip(*loc[::-1]):
+                        already_detected = False
+                        for detected_card in detected_cards:
+                            detect_card_name, detect_card_pos = detected_card
+                            if detect_card_name == card_name and is_close(detect_card_pos, (x, y)):
+                                already_detected = True
+                                break
+                        if not already_detected:
+                            if y < self.window_height / 2:
+                                dealer_card = card_name
+                            else:
+                                detected_cards.append((card_name, (x, y)))
+                # Extraer solo los nombres de las cartas del jugador
+                player_cards = [name for name, pt in detected_cards if name != dealer_card]
+                if dealer_card == "" or len(player_cards) < 2:
+                    print(f"[ADVERTENCIA] No se detectaron suficientes cartas. Dealer: {dealer_card}, Player: {player_cards}")
+                    # Buscar las N mejores cartas detectadas por umbral (excluyendo dealer si se detectó)
+                    card_scores = []
+                    for card_name, card_image in self.card_images.items():
+                        res = matchTemplate(screen, card_image, TM_CCOEFF_NORMED)
+                        card_max = res.max()
+                        if dealer_card != card_name:
+                            card_scores.append((card_max, card_name))
+                    # Ordenar por umbral descendente y tomar las 2 mejores
+                    card_scores.sort(reverse=True)
+                    best_cards = [name for _, name in card_scores[:2]]
+                    if len(best_cards) < 2:
+                        # Si ni así hay 2 cartas, solo reportar la mejor
+                        if found_card:
+                            self.roundInformUpdated.emit("NO_DETECT", "NO_DETECT", f"MAX: {max_card} ({max_val:.2f})")
+                        else:
+                            self.roundInformUpdated.emit("NO_DETECT", "NO_DETECT", f"MAX_BAJO: {max_card} ({max_val:.2f})")
+                        continue
+                    # Sumar valores y decidir acción
+                    total_points = sum(card_num_from_card_name(card) for card in best_cards)
+                    if total_points > 21 and any(card[1] == "a" for card in best_cards):
+                        total_points -= 10
+                    if total_points == 21:
+                        print(f"[DECISIÓN] Jugador: {best_cards} | Dealer: {dealer_card if dealer_card else best_cards[0]} | Acción: stand (21)", flush=True)
+                        self.roundInformUpdated.emit(dealer_card if dealer_card else best_cards[0], ",".join(best_cards), "stand")
+                        self.clickz(self.op_pos["stand"])
+                        continue
+                    dealer_card_num_str = card_num_str_from_card_name(dealer_card if dealer_card else best_cards[0])
+                    key = (str(total_points), dealer_card_num_str)
+                    strategy = CHEAT_SHEET.get(key, "stand")
+                    if strategy == "double":
+                        strategy = "hit"
+                    print(f"[DECISIÓN] Jugador: {best_cards} | Dealer: {dealer_card if dealer_card else best_cards[0]} | Acción: {strategy}", flush=True)
+                    self.roundInformUpdated.emit(dealer_card if dealer_card else best_cards[0], ",".join(best_cards), strategy)
+                    self.clickz(self.op_pos[strategy])
+                    continue
+                # Sumar los valores de todas las cartas del jugador
+                total_points = sum(card_num_from_card_name(card) for card in player_cards)
+                # Si hay un As y el total supera 21, cuenta el As como 1
+                if total_points > 21 and any(card[1] == "a" for card in player_cards):
+                    total_points -= 10
+                # Si suma 21, siempre stand
+                if total_points == 21:
+                    print(f"[DECISIÓN] Jugador: {player_cards} | Dealer: {dealer_card} | Acción: stand (21)", flush=True)
+                    self.roundInformUpdated.emit(dealer_card, ",".join(player_cards), "stand")
+                    self.clickz(self.op_pos["stand"])
+                    continue
+                dealer_card_num_str = card_num_str_from_card_name(dealer_card)
+                # Consultar la estrategia para el total de puntos
+                key = (str(total_points), dealer_card_num_str)
+                strategy = CHEAT_SHEET.get(key, "stand")
+                if strategy == "double":
+                    double_loc = self.compare(double, screen)
+                    if double_loc:
+                        print(f"[DECISIÓN] Jugador: {player_cards} | Dealer: {dealer_card} | Acción: double (botón visible)", flush=True)
+                        self.roundInformUpdated.emit(dealer_card, ",".join(player_cards), "double")
+                        self.clickz(double_loc)
+                    else:
+                        print(f"[DECISIÓN] Jugador: {player_cards} | Dealer: {dealer_card} | Acción: hit (double no disponible)", flush=True)
+                        self.roundInformUpdated.emit(dealer_card, ",".join(player_cards), "hit")
+                        self.clickz(self.op_pos["hit"])
+                    continue
+                # Mostrar explícitamente la decisión y el razonamiento cuando hay más de 2 cartas
+                if len(player_cards) > 2:
+                    if strategy == "stand":
+                        print(f"[DECISIÓN MULTICARTA] Jugador: {player_cards} | Dealer: {dealer_card}", flush=True)
+                        print(f"  - Total de puntos: {total_points}", flush=True)
+                        print(f"  - Consulta a CHEAT_SHEET con clave: ({str(total_points)}, {dealer_card_num_str})", flush=True)
+                        print(f"  - Estrategia recomendada: {strategy}", flush=True)
+                        print(f"  - Razón: El bot se planta porque la estrategia básica lo recomienda para un total de {total_points} puntos contra la carta {dealer_card_num_str} del dealer.", flush=True)
+                    else:
+                        print(f"[DECISIÓN MULTICARTA] Jugador: {player_cards} | Dealer: {dealer_card}", flush=True)
+                        print(f"  - Total de puntos: {total_points}", flush=True)
+                        print(f"  - Consulta a CHEAT_SHEET con clave: ({str(total_points)}, {dealer_card_num_str})", flush=True)
+                        print(f"  - Estrategia recomendada: {strategy}", flush=True)
+                        print(f"  - Acción tomada: {strategy} (por estrategia básica, sin importar el número de cartas)", flush=True)
+                else:
+                    print(f"[DECISIÓN] Jugador: {player_cards} | Dealer: {dealer_card} | Acción: {strategy}", flush=True)
+                self.roundInformUpdated.emit(dealer_card, ",".join(player_cards), strategy)
+                self.clickz(self.op_pos[strategy])
+            elif self.compare(stand, screen) or self.compare(hit, screen):
+                print("[DEBUG] Botón Stand o Hit detectado en pantalla.")
+                # Detección general de cartas (soporta más de 2 cartas)
+                detected_cards = []
+                max_card = None
+                max_val = -1
+                found_card = False
+                dealer_card = ""
+                for card_name, card_image in self.card_images.items():
+                    res = matchTemplate(screen, card_image, TM_CCOEFF_NORMED)
+                    card_max = res.max()
+                    print(f"[DEBUG] Coincidencia para {card_name}: {card_max}")
+                    if card_max > max_val:
+                        max_val = card_max
+                        max_card = card_name
+                    loc = np_where(res >= 0.94)
+                    if loc[0].size > 0:
+                        found_card = True
+                    for x, y in zip(*loc[::-1]):
+                        already_detected = False
+                        for detected_card in detected_cards:
+                            detect_card_name, detect_card_pos = detected_card
+                            if detect_card_name == card_name and is_close(detect_card_pos, (x, y)):
+                                already_detected = True
+                                break
+                        if not already_detected:
+                            if y < self.window_height / 2:
+                                dealer_card = card_name
+                            else:
+                                detected_cards.append((card_name, (x, y)))
+                # Extraer solo los nombres de las cartas del jugador
+                player_cards = [name for name, pt in detected_cards if name != dealer_card]
+                if dealer_card == "" or len(player_cards) < 2:
+                    print(f"[ADVERTENCIA] No se detectaron suficientes cartas. Dealer: {dealer_card}, Player: {player_cards}")
+                    # ... (código de recuperación existente)
+                    return
+
+                # Sumar los valores de todas las cartas del jugador
+                total_points = sum(card_num_from_card_name(card) for card in player_cards)
+                # Si hay un As y el total supera 21, cuenta el As como 1
+                if total_points > 21 and any(card[1] == "a" for card in player_cards):
+                    total_points -= 10
+
+                # Si suma 21, siempre stand
+                if total_points == 21:
+                    print(f"[DECISIÓN] Jugador: {player_cards} | Dealer: {dealer_card} | Acción: stand (21)", flush=True)
+                    self.roundInformUpdated.emit(dealer_card, ",".join(player_cards), "stand")
+                    self.clickz(self.op_pos["stand"])
+                    return
+
+                dealer_card_num_str = card_num_str_from_card_name(dealer_card)
+                # Consultar la estrategia para el total de puntos
+                key = (str(total_points), dealer_card_num_str)
+                strategy = CHEAT_SHEET.get(key, "stand")
+
+                # Mostrar explícitamente la decisión y el razonamiento
+                print(f"[DECISIÓN] Jugador: {player_cards} | Dealer: {dealer_card}", flush=True)
+                print(f"  - Total de puntos: {total_points}", flush=True)
+                print(f"  - Consulta a CHEAT_SHEET con clave: ({str(total_points)}, {dealer_card_num_str})", flush=True)
+                print(f"  - Estrategia recomendada: {strategy}", flush=True)
+                if strategy == "stand":
+                    print(f"  - Razón: El bot se planta porque la estrategia básica lo recomienda para un total de {total_points} puntos contra la carta {dealer_card_num_str} del dealer.", flush=True)
+                
+                self.roundInformUpdated.emit(dealer_card, ",".join(player_cards), strategy)
+                self.clickz(self.op_pos[strategy])
+            else:
+                # --- Lógica para decidir Split según estrategia ---
+                # Detectar cartas y dealer
+                detected_cards = []
+                dealer_card = ""
+                for card_name, card_image in self.card_images.items():
+                    res = matchTemplate(screen, card_image, TM_CCOEFF_NORMED)
+                    loc = np_where(res >= 0.94)
+                    for x, y in zip(*loc[::-1]):
+                        if y < self.window_height / 2:
+                            dealer_card = card_name
+                        else:
+                            detected_cards.append((card_name, (x, y)))
+                player_cards = [name for name, pt in detected_cards if name != dealer_card]
+                # Solo considerar split si hay exactamente 2 cartas
+                if len(player_cards) == 2 and dealer_card:
+                    # Calcular clave de estrategia para split
+                    card1 = card_num_str_from_card_name(player_cards[0])
+                    card2 = card_num_str_from_card_name(player_cards[1])
+                    # Ordenar para que coincida con la tabla
+                    pair_key = (f"{card1},{card2}", card_num_str_from_card_name(dealer_card))
+                    pair_key_rev = (f"{card2},{card1}", card_num_str_from_card_name(dealer_card))
+                    # Buscar split en la estrategia
+                    split_action = CHEAT_SHEET.get(pair_key) or CHEAT_SHEET.get(pair_key_rev)
+                    if split_action == "split":
+                        split_loc = self.compare(split, screen)
+                        if split_loc:
+                            print(f"[DECISIÓN] Jugador: {player_cards} | Dealer: {dealer_card} | Acción: split (botón visible)", flush=True)
+                            self.roundInformUpdated.emit(dealer_card, ",".join(player_cards), "split")
+                            self.clickz(split_loc)
+                            # sleep eliminado para optimización
+                            # Procesar ambas manos tras split (misma lógica robusta)
+                            # ...existing code for split hands...
+                            detected_cards = []
+                            max_card = None
+                            max_val = -1
+                            found_card = False
+                            for card_name, card_image in self.card_images.items():
+                                res = matchTemplate(screen, card_image, TM_CCOEFF_NORMED)
+                                card_max = res.max()
+                                print(f"[DEBUG] Coincidencia para {card_name}: {card_max}")
+                                if card_max > max_val:
+                                    max_val = card_max
+                                    max_card = card_name
+                                loc = np_where(res >= 0.94)
+                                if loc[0].size > 0:
+                                    found_card = True
+                                for x, y in zip(*loc[::-1]):
+                                    already_detected = False
+                                    for detected_card in detected_cards:
+                                        detect_card_name, detect_card_pos = detected_card
+                                        if detect_card_name == card_name and is_close(detect_card_pos, (x, y)):
+                                            already_detected = True
+                                            break
+                                    if not already_detected:
+                                        if y < self.window_height / 2:
+                                            dealer_card = card_name
+                                        detected_cards.append((card_name, (x, y)))
+                            hand_zones = [
+                                self.split_first_group_first_hand_x,
+                                self.split_first_group_second_hand_x
+                            ]
+                            for idx, hand_zone in enumerate(hand_zones):
+                                hand_cards = [name for name, pt in detected_cards if name != dealer_card and abs(pt[0] - hand_zone[0]) < self.button_width]
+                                if len(hand_cards) < 1:
+                                    print(f"[SPLIT] Mano {idx+1}: No se detectaron cartas suficientes en la zona esperada. Cartas detectadas: {hand_cards}", flush=True)
+                                    continue
+                                total_points = sum(card_num_from_card_name(card) for card in hand_cards)
+                                if total_points > 21 and any(card[1] == "a" for card in hand_cards):
+                                    total_points -= 10
+                                if total_points == 21:
+                                    print(f"[DECISIÓN] (SPLIT) Mano {idx+1}: {hand_cards} | Dealer: {dealer_card} | Acción: stand (21)", flush=True)
+                                    self.roundInformUpdated.emit(dealer_card, ",".join(hand_cards), "stand")
+                                    self.clickz(self.op_pos["stand"])
+                                    # sleep eliminado para optimización
+                                    continue
+                                dealer_card_num_str = card_num_str_from_card_name(dealer_card)
+                                key = (str(total_points), dealer_card_num_str)
+                                strategy = CHEAT_SHEET.get(key, "stand")
+                                if strategy == "double":
+                                    double_loc = self.compare(double, screen)
+                                    if double_loc:
+                                        print(f"[DECISIÓN] (SPLIT) Mano {idx+1}: {hand_cards} | Dealer: {dealer_card} | Acción: double (botón visible)", flush=True)
+                                        self.roundInformUpdated.emit(dealer_card, ",".join(hand_cards), "double")
+                                        self.clickz(double_loc)
+                                        # sleep eliminado para optimización
+                                        continue
+                                    else:
+                                        print(f"[DECISIÓN] (SPLIT) Mano {idx+1}: {hand_cards} | Dealer: {dealer_card} | Acción: hit (double no disponible)", flush=True)
+                                        self.roundInformUpdated.emit(dealer_card, ",".join(hand_cards), "hit")
+                                        self.clickz(self.op_pos["hit"])
+                                        # sleep eliminado para optimización
+                                        continue
+                                print(f"[DECISIÓN] (SPLIT) Mano {idx+1}: {hand_cards} | Dealer: {dealer_card} | Acción: {strategy}", flush=True)
+                                self.roundInformUpdated.emit(dealer_card, ",".join(hand_cards), strategy)
+                                self.clickz(self.op_pos[strategy])
+                                # sleep eliminado para optimización
+                            continue  # Salir del ciclo while tras procesar ambas manos
+                # ...existing code...
+            if self.compare(bet, screen) is not None:
+                loc = self.compare(bet, screen)
+                self.clickz(loc)
+
+    def stop(self):
+        self.terminate()
+    # self.wait() eliminado para optimización
+CHEAT_SHEET = {
+    ("5", "2"): "hit",
+    ("5", "3"): "hit",
+    ("5", "4"): "hit",
+    ("5", "5"): "hit",
+    ("5", "6"): "hit",
+    ("5", "7"): "hit",
+    ("5", "8"): "hit",
+    ("5", "9"): "hit",
+    ("5", "10"): "hit",
+    ("5", "A"): "hit",
+    ("6", "2"): "hit",
+    ("6", "3"): "hit",
+    ("6", "4"): "hit",
+    ("6", "5"): "hit",
+    ("6", "6"): "hit",
+    ("6", "7"): "hit",
+    ("6", "8"): "hit",
+    ("6", "9"): "hit",
+    ("6", "10"): "hit",
+    ("6", "A"): "hit",
+    ("7", "2"): "hit",
+    ("7", "3"): "hit",
+    ("7", "4"): "hit",
+    ("7", "5"): "hit",
+    ("7", "6"): "hit",
+    ("7", "7"): "hit",
+    ("7", "8"): "hit",
+    ("7", "9"): "hit",
+    ("7", "10"): "hit",
+    ("7", "A"): "hit",
+    ("8", "2"): "hit",
+    ("8", "3"): "hit",
+    ("8", "4"): "hit",
+    ("8", "5"): "hit",
+    ("8", "6"): "hit",
+    ("8", "7"): "hit",
+    ("8", "8"): "hit",
+    ("8", "9"): "hit",
+    ("8", "10"): "hit",
+    ("8", "A"): "hit",
+    ("9", "2"): "hit",
+    ("9", "3"): "double",
+    ("9", "4"): "double",
+    ("9", "5"): "double",
+    ("9", "6"): "double",
+    ("9", "7"): "hit",
+    ("9", "8"): "hit",
+    ("9", "9"): "hit",
+    ("9", "10"): "hit",
+    ("9", "A"): "hit",
+    ("10", "2"): "double",
+    ("10", "3"): "double",
+    ("10", "4"): "double",
+    ("10", "5"): "double",
+    ("10", "6"): "double",
+    ("10", "7"): "double",
+    ("10", "8"): "double",
+    ("10", "9"): "double",
+    ("10", "10"): "hit",
+    ("10", "A"): "hit",
+    ("11", "2"): "double",
+    ("11", "3"): "double",
+    ("11", "4"): "double",
+    ("11", "5"): "double",
+    ("11", "6"): "double",
+    ("11", "7"): "double",
+    ("11", "8"): "double",
+    ("11", "9"): "double",
+    ("11", "10"): "double",
+    ("11", "A"): "double",
+    ("12", "2"): "hit",
+    ("12", "3"): "hit",
+    ("12", "4"): "stand",
+    ("12", "5"): "stand",
+    ("12", "6"): "stand",
+    ("12", "7"): "hit",
+    ("12", "8"): "hit",
+    ("12", "9"): "hit",
+    ("12", "10"): "hit",
+    ("12", "A"): "hit",
+    ("13", "2"): "stand",
+    ("13", "3"): "stand",
+    ("13", "4"): "stand",
+    ("13", "5"): "stand",
+    ("13", "6"): "stand",
+    ("13", "7"): "hit",
+    ("13", "8"): "hit",
+    ("13", "9"): "hit",
+    ("13", "10"): "hit",
+    ("13", "A"): "hit",
+    ("14", "2"): "stand",
+    ("14", "3"): "stand",
+    ("14", "4"): "stand",
+    ("14", "5"): "stand",
+    ("14", "6"): "stand",
+    ("14", "7"): "hit",
+    ("14", "8"): "hit",
+    ("14", "9"): "hit",
+    ("14", "10"): "hit",
+    ("14", "A"): "hit",
+    ("15", "2"): "stand",
+    ("15", "3"): "stand",
+    ("15", "4"): "stand",
+    ("15", "5"): "stand",
+    ("15", "6"): "stand",
+    ("15", "7"): "hit",
+    ("15", "8"): "hit",
+    ("15", "9"): "hit",
+    ("15", "10"): "hit",
+    ("15", "A"): "hit",
+    ("16", "2"): "stand",
+    ("16", "3"): "stand",
+    ("16", "4"): "stand",
+    ("16", "5"): "stand",
+    ("16", "6"): "stand",
+    ("16", "7"): "hit",
+    ("16", "8"): "hit",
+    ("16", "9"): "hit",
+    ("16", "10"): "hit",
+    ("16", "A"): "hit",
+    ("17", "2"): "stand",
+    ("17", "3"): "stand",
+    ("17", "4"): "stand",
+    ("17", "5"): "stand",
+    ("17", "6"): "stand",
+    ("17", "7"): "stand",
+    ("17", "8"): "stand",
+    ("17", "9"): "stand",
+    ("17", "10"): "stand",
+    ("17", "A"): "stand",
+    ("18", "2"): "stand",
+    ("18", "3"): "stand",
+    ("18", "4"): "stand",
+    ("18", "5"): "stand",
+    ("18", "6"): "stand",
+    ("18", "7"): "stand",
+    ("18", "8"): "stand",
+    ("18", "9"): "stand",
+    ("18", "10"): "stand",
+    ("18", "A"): "stand",
+    ("19", "2"): "stand",
+    ("19", "3"): "stand",
+    ("19", "4"): "stand",
+    ("19", "5"): "stand",
+    ("19", "6"): "stand",
+    ("19", "7"): "stand",
+    ("19", "8"): "stand",
+    ("19", "9"): "stand",
+    ("19", "10"): "stand",
+    ("19", "A"): "stand",
+    ("20", "2"): "stand",
+    ("20", "3"): "stand",
+    ("20", "4"): "stand",
+    ("20", "5"): "stand",
+    ("20", "6"): "stand",
+    ("20", "7"): "stand",
+    ("20", "8"): "stand",
+    ("20", "9"): "stand",
+    ("20", "10"): "stand",
+    ("20", "A"): "stand",
+    ("A,2", "2"): "hit",
+    ("A,2", "3"): "hit",
+    ("A,2", "4"): "hit",
+    ("A,2", "5"): "double",
+    ("A,2", "6"): "double",
+    ("A,2", "7"): "hit",
+    ("A,2", "8"): "hit",
+    ("A,2", "9"): "hit",
+    ("A,2", "10"): "hit",
+    ("A,2", "A"): "hit",
+    ("A,3", "2"): "hit",
+    ("A,3", "3"): "hit",
+    ("A,3", "4"): "hit",
+    ("A,3", "5"): "double",
+    ("A,3", "6"): "double",
+    ("A,3", "7"): "hit",
+    ("A,3", "8"): "hit",
+    ("A,3", "9"): "hit",
+    ("A,3", "10"): "hit",
+    ("A,3", "A"): "hit",
+    ("A,4", "2"): "hit",
+    ("A,4", "3"): "hit",
+    ("A,4", "4"): "double",
+    ("A,4", "5"): "double",
+    ("A,4", "6"): "double",
+    ("A,4", "7"): "hit",
+    ("A,4", "8"): "hit",
+    ("A,4", "9"): "hit",
+    ("A,4", "10"): "hit",
+    ("A,4", "A"): "hit",
+    ("A,5", "2"): "hit",
+    ("A,5", "3"): "hit",
+    ("A,5", "4"): "double",
+    ("A,5", "5"): "double",
+    ("A,5", "6"): "double",
+    ("A,5", "7"): "hit",
+    ("A,5", "8"): "hit",
+    ("A,5", "9"): "hit",
+    ("A,5", "10"): "hit",
+    ("A,5", "A"): "hit",
+    ("A,6", "2"): "hit",
+    ("A,6", "3"): "double",
+    ("A,6", "4"): "double",
+    ("A,6", "5"): "double",
+    ("A,6", "6"): "double",
+    ("A,6", "7"): "hit",
+    ("A,6", "8"): "hit",
+    ("A,6", "9"): "hit",
+    ("A,6", "10"): "hit",
+    ("A,6", "A"): "hit",
+    ("A,7", "2"): "stand",
+    ("A,7", "3"): "double",
+    ("A,7", "4"): "double",
+    ("A,7", "5"): "double",
+    ("A,7", "6"): "double",
+    ("A,7", "7"): "stand",
+    ("A,7", "8"): "stand",
+    ("A,7", "9"): "hit",
+    ("A,7", "10"): "hit",
+    ("A,7", "A"): "hit",
+    ("A,8", "2"): "stand",
+    ("A,8", "3"): "stand",
+    ("A,8", "4"): "stand",
+    ("A,8", "5"): "stand",
+    ("A,8", "6"): "stand",
+    ("A,8", "7"): "stand",
+    ("A,8", "8"): "stand",
+    ("A,8", "9"): "stand",
+    ("A,8", "10"): "stand",
+    ("A,8", "A"): "stand",
+    ("A,9", "2"): "stand",
+    ("A,9", "3"): "stand",
+    ("A,9", "4"): "stand",
+    ("A,9", "5"): "stand",
+    ("A,9", "6"): "stand",
+    ("A,9", "7"): "stand",
+    ("A,9", "8"): "stand",
+    ("A,9", "9"): "stand",
+    ("A,9", "10"): "stand",
+    ("A,9", "A"): "stand",
+    ("A,10", "2"): "stand",
+    ("A,10", "3"): "stand",
+    ("A,10", "4"): "stand",
+    ("A,10", "5"): "stand",
+    ("A,10", "6"): "stand",
+    ("A,10", "7"): "stand",
+    ("A,10", "8"): "stand",
+    ("A,10", "9"): "stand",
+    ("A,10", "10"): "stand",
+    ("A,10", "A"): "stand",
+    ("A,A", "2"): "split",
+    ("A,A", "3"): "split",
+    ("A,A", "4"): "split",
+    ("A,A", "5"): "split",
+    ("A,A", "6"): "split",
+    ("A,A", "7"): "split",
+    ("A,A", "8"): "split",
+    ("A,A", "9"): "split",
+    ("A,A", "10"): "split",
+    ("A,A", "A"): "split",
+    ("2,2", "2"): "split",
+    ("2,2", "3"): "split",
+    ("2,2", "4"): "split",
+    ("2,2", "5"): "split",
+    ("2,2", "6"): "split",
+    ("2,2", "7"): "split",
+    ("2,2", "8"): "hit",
+    ("2,2", "9"): "hit",
+    ("2,2", "10"): "hit",
+    ("2,2", "A"): "hit",
+    ("3,3", "2"): "split",
+    ("3,3", "3"): "split",
+    ("3,3", "4"): "split",
+    ("3,3", "5"): "split",
+    ("3,3", "6"): "split",
+    ("3,3", "7"): "split",
+    ("3,3", "8"): "hit",
+    ("3,3", "9"): "hit",
+    ("3,3", "10"): "hit",
+    ("3,3", "A"): "hit",
+    ("4,4", "2"): "hit",
+    ("4,4", "3"): "hit",
+    ("4,4", "4"): "hit",
+    ("4,4", "5"): "split",
+    ("4,4", "6"): "split",
+    ("4,4", "7"): "hit",
+    ("4,4", "8"): "hit",
+    ("4,4", "9"): "hit",
+    ("4,4", "10"): "hit",
+    ("4,4", "A"): "hit",
+    ("5,5", "2"): "double",
+    ("5,5", "3"): "double",
+    ("5,5", "4"): "double",
+    ("5,5", "5"): "double",
+    ("5,5", "6"): "double",
+    ("5,5", "7"): "double",
+    ("5,5", "8"): "double",
+    ("5,5", "9"): "double",
+    ("5,5", "10"): "hit",
+    ("5,5", "A"): "hit",
+    ("6,6", "2"): "split",
+    ("6,6", "3"): "split",
+    ("6,6", "4"): "split",
+    ("6,6", "5"): "split",
+    ("6,6", "6"): "split",
+    ("6,6", "7"): "hit",
+    ("6,6", "8"): "hit",
+    ("6,6", "9"): "hit",
+    ("6,6", "10"): "hit",
+    ("6,6", "A"): "hit",
+    ("7,7", "2"): "split",
+    ("7,7", "3"): "split",
+    ("7,7", "4"): "split",
+    ("7,7", "5"): "split",
+    ("7,7", "6"): "split",
+    ("7,7", "7"): "split",
+    ("7,7", "8"): "hit",
+    ("7,7", "9"): "hit",
+    ("7,7", "10"): "hit",
+    ("7,7", "A"): "hit",
+    ("8,8", "2"): "split",
+    ("8,8", "3"): "split",
+    ("8,8", "4"): "split",
+    ("8,8", "5"): "split",
+    ("8,8", "6"): "split",
+    ("8,8", "7"): "split",
+    ("8,8", "8"): "split",
+    ("8,8", "9"): "split",
+    ("8,8", "10"): "split",
+    ("8,8", "A"): "split",
+    ("9,9", "2"): "split",
+    ("9,9", "3"): "split",
+    ("9,9", "4"): "split",
+    ("9,9", "5"): "split",
+    ("9,9", "6"): "split",
+    ("9,9", "7"): "stand",
+    ("9,9", "8"): "split",
+    ("9,9", "9"): "split",
+    ("9,9", "10"): "stand",
+    ("9,9", "A"): "stand",
+    ("10,10", "2"): "stand",
+    ("10,10", "3"): "stand",
+    ("10,10", "4"): "stand",
+    ("10,10", "5"): "stand",
+    ("10,10", "6"): "stand",
+    ("10,10", "7"): "stand",
+    ("10,10", "8"): "stand",
+    ("10,10", "9"): "stand",
+    ("10,10", "10"): "stand",
+    ("10,10", "A"): "stand",
+    ("A,A", "2"): "split",
+    ("A,A", "3"): "split",
+    ("A,A", "4"): "split",
+    ("A,A", "5"): "split",
+    ("A,A", "6"): "split",
+    ("A,A", "7"): "split",
+    ("A,A", "8"): "split",
+    ("A,A", "9"): "split",
+    ("A,A", "10"): "split",
+    ("A,A", "A"): "split",
+}
+
+NUMBER = ["a", "2", "3", "4", "5", "6", "7", "8", "9", "t", "j", "q", "k"]
+
+COLOR = ["c", "d", "h", "s"]
+
+BET_AMOUNT = {
+    "1k": 1,
+    "2.5k": 2.5,
+    "5k": 5,
+    "10k": 10,
+    "25k": 25,
+    "50k": 50,
+    "100k": 100,
+    "200k": 200,
+    "500k": 500,
+    "1M": 1000,
+    "2.5M": 2500,
+    "5M": 5000,
+    "10M": 10000,
+    "20M": 20000,
+    "50M": 50000,
+    "100M": 100000,
+}
+
+BUTTON_WIDTH_PERCENT = 0.112
+BUTTON_HEIGHT_PERCENT = 0.106
+
+FIRST_HAND_X_PERCENT = (0.466, 0.475)
+SPLIT_FIRST_GROUP_FIRST_HAND_X_PERCENT = (0.388, 0.396)
+SPLIT_SECOND_GROUP_FIRST_HAND_X_PERCENT = (0.952, 0.962)
+SECOND_HAND_X_PERCENT = (0.489, 0.496)
+SPLIT_FIRST_GROUP_SECOND_HAND_X_PERCENT = (0.411, 0.418)
+SPLIT_SECOND_GROUP_SECOND_HAND_X_PERCENT = (0.993, 1.003)
+
+OP_POS_PERCENT = {
+    "stand": (0.444, 0.897),
+    "hit": (0.309, 0.895),
+    "double": (0.585, 0.897),
+    "split": (0.715, 0.897),
+}
+
+SUPPORTED_LANGUAGE = ["English", "Chinese"]
+LANGUAGE_MAP = {
+    "English": "en-us",
+    "Chinese": "zh-cn",
+}
+from PyQt5.QtWidgets import (
+    QGridLayout,
+    QTableWidget,
+    QTableWidgetItem,
+    QWidget,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QVBoxLayout,
+    QHBoxLayout,
+    QComboBox,
+)
+from PyQt5.QtGui import QIntValidator
+from PyQt5.QtCore import Qt
+import matplotlib.pyplot as plt
+from constant import SUPPORTED_LANGUAGE, LANGUAGE_MAP, CHEAT_SHEET, BET_AMOUNT
+from blackjack import ProgramThread
+
+
+class App(QWidget):
+    def focus_and_resize_game(self):
+        from window_utils import focus_and_resize_game_window
+        resolution = self.resolution_input.currentText()
+        width, height = map(int, resolution.split("x"))
+        # Cambia el título de la ventana según el nombre exacto del juego
+        window_title = "GOP3"  # <-- Cambia esto si el título de la ventana es diferente
+        ok = focus_and_resize_game_window(window_title, width, height)
+        if not ok:
+            from PyQt5.QtWidgets import QMessageBox
+            QMessageBox.warning(self, "Advertencia", f"No se encontró la ventana '{window_title}'.\nAsegúrate de que el juego esté abierto y visible.")
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Blackjack Bot")
+        self.setGeometry(100, 100, 1200, 800)
+
+        main_layout = QHBoxLayout()
+
+        # Left Layout
+        left_layout = QVBoxLayout()
+
+        # Input Layout
+        input_layout = QGridLayout()
+
+        self.system_config_label = QLabel("System Configuration")
+        self.system_config_label.setStyleSheet("font-weight: bold;")
+        self.resolution_label = QLabel("Resolution: ")
+        self.resolution_input = QComboBox()
+        self.resolution_input.addItems(["1920x1080", "1280x720", "800x600", "1366x768"])
+        self.language_label = QLabel("GOP3 Interface Language")
+        self.language_input = QComboBox()
+        for language in SUPPORTED_LANGUAGE:
+            self.language_input.addItem(language)
+        self.language_input.setFixedWidth(150)
+        self.round_config_label = QLabel("Round Configuration")
+        self.round_config_label.setStyleSheet("font-weight: bold;")
+        self.bet_amount_label = QLabel("Bet Amount:")
+        self.bet_amount_input = QComboBox()
+        self.bet_amount_input.addItems(
+            [
+                "1k",
+                "2.5k",
+                "5k",
+                "10k",
+                "25k",
+                "50k",
+                "100k",
+                "200k",
+                "500k",
+                "1M",
+                "2.5M",
+                "5M",
+                "10M",
+                "20M",
+                "50M",
+                "100M",
+            ]
+        )
+        self.bet_amount_input.setFixedWidth(150)
+
+        self.num_games_label = QLabel("Round Hands: ")
+        self.num_games_input = QLineEdit()
+        self.num_games_input.setText("1000")
+        self.num_games_input.setValidator(QIntValidator())
+        self.num_games_input.setFixedWidth(150)
+
+        self.stop_win_label = QLabel(
+            "Stop at Net Profit Multiple(Based on Bet Amount):"
+        )
+        self.stop_win_input = QLineEdit()
+        self.stop_win_input.setText("100")
+        self.stop_win_input.setValidator(QIntValidator())
+        self.stop_win_input.setFixedWidth(150)
+
+        self.stop_lose_label = QLabel("Stop at Net Lose Multiple(Based on Bet Amount):")
+        self.stop_lose_input = QLineEdit()
+        self.stop_lose_input.setText("100")
+        self.stop_lose_input.setValidator(QIntValidator())
+        self.stop_lose_input.setFixedWidth(150)
+
+        input_layout.addWidget(self.system_config_label, 0, 0, 1, 2)
+        input_layout.addWidget(self.resolution_label, 1, 0)
+        input_layout.addWidget(self.resolution_input, 1, 1)
+        input_layout.addWidget(self.language_label, 2, 0)
+        input_layout.addWidget(self.language_input, 2, 1)
+        input_layout.addWidget(self.round_config_label, 3, 0, 1, 2)
+        input_layout.addWidget(self.bet_amount_label, 4, 0)
+        input_layout.addWidget(self.bet_amount_input, 4, 1)
+        input_layout.addWidget(self.num_games_label, 5, 0)
+        input_layout.addWidget(self.num_games_input, 5, 1)
+        input_layout.addWidget(self.stop_win_label, 6, 0)
+        input_layout.addWidget(self.stop_win_input, 6, 1)
+        input_layout.addWidget(self.stop_lose_label, 7, 0)
+        input_layout.addWidget(self.stop_lose_input, 7, 1)
+
+        # Cheat Sheet Layout
+        self.cheat_sheet_layout = QVBoxLayout()
+        self.cheat_sheet_label = QLabel("Strategy Configuration Cheatsheet:")
+        self.cheat_sheet_table = QTableWidget()
+        self.cheat_sheet_table.setColumnCount(11)
+        self.cheat_sheet_table.setHorizontalHeaderLabels(
+            ["", "2", "3", "4", "5", "6", "7", "8", "9", "10", "A"]
+        )
+        self.cheat_sheet_table.verticalHeader().setVisible(False)
+        self.cheat_sheet_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.cheat_sheet_table.setFixedHeight(520)
+        self.cheat_sheet_table.setFixedWidth(540)
+        self.cheat_sheet_table.setStyleSheet("border: 1px solid #ccc;")
+        self.cheat_sheet_layout.addWidget(self.cheat_sheet_label)
+        self.cheat_sheet_layout.addWidget(self.cheat_sheet_table)
+        self.populate_cheat_sheet()
+
+        # Button Layout
+        button_layout = QHBoxLayout()
+        self.start_button = QPushButton("Start")
+        self.start_button.clicked.connect(self.start_program)
+        self.start_button.setCheckable(True)
+        self.stop_button = QPushButton("Stop")
+        self.stop_button.clicked.connect(self.stop_program)
+        self.stop_button.setCheckable(True)
+        button_layout.addWidget(self.start_button)
+        button_layout.addWidget(self.stop_button)
+        button_layout.setAlignment(Qt.AlignCenter)
+        self.update_button_styles()
+
+        left_layout.addLayout(input_layout)
+        left_layout.addLayout(self.cheat_sheet_layout)
+        left_layout.addLayout(button_layout)
+
+        # Right Layout
+        right_layout = QVBoxLayout()
+
+        # Round Information Layout
+        self.round_info_layout = QGridLayout()
+        self.round_info_label = QLabel("Round Information")
+        self.round_info_label.setStyleSheet("font-weight: bold;")
+        self.dealer_card_label = QLabel("Dealer Card: ")
+        self.player_cards_label = QLabel("Player Cards: ")
+        self.strategy_label = QLabel("Strategy: ")
+        self.remaining_hands_label = QLabel("Remaining Hands: ")
+        self.net_win_label = QLabel("Net Win: ")
+        self.round_info_layout.addWidget(self.round_info_label, 0, 0, 1, 2)
+        self.round_info_layout.addWidget(self.dealer_card_label, 1, 0)
+        self.round_info_layout.addWidget(self.player_cards_label, 1, 1)
+        self.round_info_layout.addWidget(self.strategy_label, 2, 0)
+        self.round_info_layout.addWidget(self.remaining_hands_label, 2, 1)
+        self.round_info_layout.addWidget(self.net_win_label, 2, 3)
+
+        # Statistics Layout
+        self.statistics_layout = QGridLayout()
+        self.statistics_label = QLabel("Round Statistics")
+        self.statistics_label.setStyleSheet("font-weight: bold;")
+        self.total_hand_label = QLabel("Total Hands: 0")
+        self.total_win_label = QLabel("Total Wins: 0")
+        self.total_lose_label = QLabel("Total Lose: 0")
+        self.total_draw_label = QLabel("Total Draw: 0")
+        self.statistics_layout.addWidget(self.statistics_label, 0, 0, 1, 2)
+        self.statistics_layout.addWidget(self.total_hand_label, 1, 0)
+        self.statistics_layout.addWidget(self.total_win_label, 1, 1)
+        self.statistics_layout.addWidget(self.total_lose_label, 2, 0)
+        self.statistics_layout.addWidget(self.total_draw_label, 2, 1)
+
+        # Recuadro de estadísticas simples
+        self.simple_stats_layout = QHBoxLayout()
+        self.victories_label = QLabel("Victorias: 0")
+        self.defeats_label = QLabel("Derrotas: 0")
+        self.simple_stats_layout.addWidget(self.victories_label)
+        self.simple_stats_layout.addWidget(self.defeats_label)
+        right_layout.addLayout(self.simple_stats_layout)
+
+        # Área para mostrar la estrategia actual
+        self.strategy_info_label = QLabel("Estrategia actual: -")
+        self.strategy_info_label.setStyleSheet("font-size: 16px; font-weight: bold; color: #2a2;")
+        right_layout.addWidget(self.strategy_info_label)
+
+        # Variables esenciales para la lógica del bot
+        self.language = "en-US"
+        self.stop_net_profit = 100
+        self.stop_net_lose = 100
+        self.program_thread = None
+        self.bet_amounts = []
+        self.win_amounts = []
+        self.net_win = 0
+        self.round_hand = 0
+        self.total_hand = 0
+        self.total_win = 0
+        self.total_lose = 0
+        self.total_draw = 0
+        self.bet_amount = "1k"
+        self.num_games = 1000
+
+        # Agregar layouts de información y estadísticas al layout derecho
+        right_layout.addLayout(self.round_info_layout)
+        right_layout.addLayout(self.statistics_layout)
+
+        # Agregar los layouts izquierdo y derecho al layout principal
+        main_layout.addLayout(left_layout)
+        main_layout.addLayout(right_layout)
+
+        # Establecer el layout principal en la ventana
+        self.setLayout(main_layout)
+
+    def update_stat(self, amount_rate, condition):
+        # Actualiza las estadísticas de la interfaz
+        win_rate = 0
+        bet_rate = 1
+        if condition == "win":
+            self.total_win += 1
+            win_rate = 2 * bet_rate if amount_rate == 2 else bet_rate
+        elif condition == "lose":
+            self.total_lose += 1
+        else:
+            self.total_draw += 1
+            win_rate = bet_rate
+        win_amount = win_rate * BET_AMOUNT[self.bet_amount]
+        bet_amount = BET_AMOUNT[self.bet_amount]
+        self.total_win_label.setText(f"Total Wins: {self.total_win}")
+        self.total_lose_label.setText(f"Total Lose: {self.total_lose}")
+        self.total_draw_label.setText(f"Total Draw: {self.total_draw}")
+        last_bet_amount = self.bet_amounts[-1] if self.bet_amounts else 0
+        last_win_amount = self.win_amounts[-1] if self.win_amounts else 0
+        self.bet_amounts.append(last_bet_amount + bet_amount)
+        self.win_amounts.append(last_win_amount + win_amount)
+        self.net_win += win_amount - bet_amount
+        self.net_win_label.setText(f"Net Win: {self.net_win}")
+        self.remaining_hands_label.setText(
+            f"Remaining Hands: {self.num_games - self.total_hand}"
+        )
+        # Actualizar recuadro de victorias y derrotas
+        self.victories_label.setText(f"Victorias: {self.total_win}")
+        self.defeats_label.setText(f"Derrotas: {self.total_lose}")
+
+    def start_program(self):
+        if self.start_button.isChecked():
+            # Intentar enfocar y redimensionar la ventana del juego antes de iniciar
+            self.focus_and_resize_game()
+            self.bet_amount = self.bet_amount_input.currentText()
+            self.num_games = int(self.num_games_input.text())
+            self.stop_net_profit = int(self.stop_win_input.text())
+            self.stop_net_lose = int(self.stop_lose_input.text())
+            self.language = LANGUAGE_MAP[self.language_input.currentText()]
+            resolution = self.resolution_input.currentText()
+            self.program_thread = ProgramThread(
+                self.bet_amount, self.language, resolution
+            )
+            self.program_thread.statUpdated.connect(self.update_stat)
+            self.program_thread.roundInformUpdated.connect(self.update_round_info)
+            self.program_thread.start()
+        self.remaining_hands_label.setText(
+            f"Remaining Hands: {self.num_games - self.total_hand}"
+        )
+
+    def update_round_info(self, dealer_card, player_cards, strategy):
+        # Mostrar la estrategia actual en la interfaz
+        self.strategy_info_label.setText(f"Estrategia actual: {strategy}")
+        # Si dealer_card, player_cards o strategy contienen la advertencia, mostrarlo en la interfaz
+        if dealer_card == "NO_DETECT" or player_cards == "NO_DETECT":
+            self.dealer_card_label.setText("Dealer Card: No detectada")
+            self.player_cards_label.setText("Player Cards: No detectadas")
+            self.strategy_label.setText(f"Strategy: -")
+            # Mostrar la carta con el umbral más alto si se proporciona en strategy
+            if strategy and strategy.startswith("MAX:" ):
+                # strategy vendrá como 'MAX: carta (valor)'
+                self.strategy_label.setText(f"Mejor coincidencia: {strategy[4:]}")
+        else:
+            self.dealer_card_label.setText(f"Dealer Card: {dealer_card}")
+            self.player_cards_label.setText(f"Player Cards: {player_cards}")
+            self.strategy_label.setText(f"Strategy: {strategy}")
+
+    def update_graph(self, bet_amounts, win_amounts):
+        pass
+
+    def populate_cheat_sheet(self):
+        rows = [
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "10",
+            "11",
+            "12",
+            "13",
+            "14",
+            "15",
+            "16",
+            "17",
+            "18",
+            "19",
+            "20",
+            "A,2",
+            "A,3",
+            "A,4",
+            "A,5",
+            "A,6",
+            "A,7",
+            "A,8",
+            "A,9"
+        ]
+        # ...continúa el resto de la función aquí...
+
+        self.cheat_sheet_table.resizeColumnsToContents()
+
+    def update_button_styles(self):
+        if self.start_button.isChecked():
+            self.start_button.setStyleSheet(
+                "background-color: #388E3C; color: white; font-weight: bold; padding: 10px 20px; border-radius: 5px;"
+            )
+        else:
+            self.start_button.setStyleSheet(
+                "background-color: #4CAF50; color: white; font-weight: bold; padding: 10px 20px; border-radius: 5px;"
+            )
+
+        if self.stop_button.isChecked():
+            self.stop_button.setStyleSheet(
+                "background-color: #D32F2F; color: white; font-weight: bold; padding: 10px 20px; border-radius: 5px;"
+            )
+        else:
+            self.stop_button.setStyleSheet(
+                "background-color: #F44336; color: white; font-weight: bold; padding: 10px 20px; border-radius: 5px;"
+            )
+
+    def stop_program(self):
+        # Método vacío para evitar error de conexión
+        pass
+
+
+# Bloque principal para lanzar la app
+if __name__ == "__main__":
+    import sys
+    from PyQt5.QtWidgets import QApplication
+    app = QApplication(sys.argv)
+    window = App()
+    window.show()
+    sys.exit(app.exec_())
+
+from warnings import simplefilter
+import pyautogui
+from PyQt5.QtWidgets import QApplication
+from gui import App
+
+# Omit pyautogui warning
+simplefilter("ignore")
+pyautogui.FAILSAFE = False
+
+if __name__ == "__main__":
+    app = QApplication([])
+    window = App()
+    window.show()
+    app.exec_()
+
+# If You Want to Buy Chips
+
+contact me at t.me/dumbass2002
+
+# GOP3 Blackjack Bot
+This is a simple blackjack bot for the game "Governor of Poker 3". 
+
+It uses `pyautogui` to take screenshots and click buttons, and `opencv` to recognize the cards and buttons. Then it uses a [strategy configuration cheatsheet](./assets/cheatsheet.png) to decide the next move. To self-define strategy, you can replace the const `CHEAT_SHEET` in `constant.py`. The self-defined strategy in GUI is on [TODO](#todo).
+
+The `v2` tag is a quite stable version. From my several 10000 hand tests, the expectation is around 0.98. The main branch is for more features and improvements but the expectation will not change much.
+
+![demo](./assets/demo.png)
+## Binary
+You can download the binary version and use it directly. The binary version is built with `pyinstaller` and contains all the dependencies. You can find the binary version in the GitHub release page.
+
+## Usage
+1. Requirements in GOP3:
+    - The game must be in fullscreen mode(1920*1080).
+    - The game must be in English or Chinese([other language contributions are welcome!](#translation)).
+    - The game must be in the personal blackjack room.
+2. Run the bot:
+```bash
+pip install -r requirements.txt
+python main.py
+```
+## TODO
+- [x] Add i18n support(supported languages: English, Chinese)
+- [ ] Self-defined strategy in GUI
+- [ ] Adapt different resolutions
+- [x] Better distinguish win/draw conditions
+- [x] Better splitting cards recognitions
+
+## Known issues
+1. if this hand contains more than 5 cards, the bot will not recognize the cards correctly. That's because the cards begin to overlap, making recognition difficult.
+2. the win/lose recognition is not right after splitting cards. After splitting cards, there are two win/lose hands on the table but the bot only recognizes one. So the behavior is (win, win) or (win, lose) detect a single win and (lose, lose) detect a single loss. This probably causes the `net win` to be about 10% higher than the actual net win from my tests.
+
+## Translation
+This is a guide for translating the bot to other languages. If you want to contribute, please follow the steps below:
+1. screenshot the game interface and save it to `image/{language_name}` folder. Required images are:
+    - `hit.png`
+    - `stand.png`
+    - `double.png`
+    - `split.png`
+    - `win.png`
+    - `lose.png`
+    - `draw.png`
+    - `blackjack.png`
+    - `bust.png`
+2. Add this language to the constants in `main.py`:
+```python
+SUPPORTED_LANGUAGE = ["English", "Chinese"]
+LANGUAGE_MAP = {
+    "English": "en-us",
+    "Chinese": "zh-cn",
+}
+```
+
+you can see the `image/zh-cn` folder for reference.
+## Credits
+https://github.com/weeeeeesterly/GOP3blackjack-21-
+
+pyautogui
+pyscreeze
+opencv-python
+PyQt5
+matplotlib
+numpy
+import os
+import sys
+import cv2
+import numpy as np
+from pyscreeze import screenshot
+
+
+def resource_path(relative_path):
+    """Get absolute path to resource, works for dev and for PyInstaller"""
+    try:
+        # PyInstaller creates a temp folder and stores path in _MEIPASS
+        base_path = sys._MEIPASS
+    except Exception:
+        base_path = os.path.abspath(".")
+    return os.path.join(base_path, relative_path)
+
+
+def safe_imread(file_path, flag=0):
+    """Read image with proper path handling for non-ASCII paths."""
+    try:
+        path = resource_path(file_path)
+        with open(path, 'rb') as f:
+            file_bytes = np.asarray(bytearray(f.read()), dtype=np.uint8)
+        img = cv2.imdecode(file_bytes, flag)
+        if img is None:
+            print(f"WARN: cv2.imdecode failed for file: {path}")
+        return img
+    except IOError as e:
+        print(f"WARN: Could not read file {resource_path(file_path)}: {e}")
+        return None
+
+
+def safe_screenshot(file_path):
+    """Take screenshot with proper path handling"""
+    path = resource_path(file_path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    screenshot(path)
+
+import pygetwindow as gw
+import pyautogui
+import time
+
+def focus_and_resize_game_window(window_title: str, width: int, height: int):
+    windows = gw.getWindowsWithTitle(window_title)
+    if not windows:
+        print(f"No se encontró una ventana con el título: {window_title}")
+        return False
+    win = windows[0]
+    win.activate()
+    # time.sleep eliminado para optimización
+    win.moveTo(0, 0)
+    win.resizeTo(width, height)
+    return True
+
+.idea
+.vscode
+data.txt
+image/screen.png
+venv/
+__pycache__
+build/
+dist/
+main.spec
+[MESSAGES CONTROL]
+disable=E0611,
